@@ -121,6 +121,14 @@ struct SharedRetState<'ast> {
     defers: Vec<SharedDeferEntry<'ast>>,
 }
 
+#[derive(Clone)]
+struct ParamDeferEntry<'ast> {
+    call: &'ast Expr,
+    reg_cst: FnState,
+    reg_aliases: HashMap<String, HashSet<usize>>,
+    tag: usize,
+}
+
 fn restore_map_entry<V: Clone>(
     target: &mut HashMap<String, V>,
     pre: &HashMap<String, V>,
@@ -3692,17 +3700,109 @@ impl<'a> Checker<'a> {
             param_names.insert((*name).to_string());
         }
         let mut out: HashSet<(usize, usize)> = HashSet::new();
+        let mut defers: Vec<ParamDeferEntry<'_>> = Vec::new();
         self.walk_block_param_stores(
             body,
             &mut cst,
             &mut aliases,
+            &mut defers,
             &param_names,
             depth,
             &mut out,
         );
+        self.replay_param_store_defers(&defers, &cst, &mut aliases, &param_names, depth, &mut out);
         let mut pairs: Vec<(usize, usize)> = out.into_iter().collect();
         pairs.sort_unstable();
         pairs
+    }
+
+    fn merge_param_store_defer<'ast>(
+        defers: &mut Vec<ParamDeferEntry<'ast>>,
+        entry: ParamDeferEntry<'ast>,
+    ) -> bool {
+        if let Some(existing) = defers.iter_mut().find(|d| d.tag == entry.tag) {
+            let mut grew = false;
+            for (k, v) in entry.reg_aliases {
+                let dst = existing.reg_aliases.entry(k).or_default();
+                let before = dst.len();
+                dst.extend(v);
+                grew |= dst.len() != before;
+            }
+            return grew;
+        }
+        defers.push(entry);
+        true
+    }
+
+    fn merge_param_store_defers<'ast>(
+        into: &mut Vec<ParamDeferEntry<'ast>>,
+        from: Vec<ParamDeferEntry<'ast>>,
+    ) -> bool {
+        let mut grew = false;
+        for entry in from {
+            grew |= Self::merge_param_store_defer(into, entry);
+        }
+        grew
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_param_store_defers(
+        &self,
+        defers: &[ParamDeferEntry<'_>],
+        cst: &FnState,
+        aliases: &mut std::collections::HashMap<String, HashSet<usize>>,
+        param_names: &HashSet<String>,
+        depth: usize,
+        out: &mut HashSet<(usize, usize)>,
+    ) {
+        for entry in defers.iter().rev() {
+            let mut replay_cst = cst.clone();
+            for (k, v) in &entry.reg_cst.closure_defs {
+                replay_cst
+                    .closure_defs
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            for scope in &entry.reg_cst.scopes {
+                for (k, v) in scope {
+                    if replay_cst.env_lookup(k).is_none() {
+                        replay_cst.env_define(k, v.clone());
+                    }
+                }
+            }
+            for (k, v) in &entry.reg_cst.env {
+                if replay_cst.env_lookup(k).is_none() {
+                    replay_cst.env_define(k, v.clone());
+                }
+            }
+            let mut replay_aliases = aliases.clone();
+            for (k, v) in &entry.reg_aliases {
+                if cst.env_lookup(k).is_none() {
+                    replay_aliases.entry(k.clone()).or_default().extend(v);
+                }
+            }
+            if let Expr::Call { callee, args, .. } = crate::model::unwrap_parens(entry.call) {
+                let cr = CallRef {
+                    callee,
+                    args,
+                    span: entry.call.span(),
+                };
+                self.walk_call_param_stores(
+                    &cr,
+                    &replay_cst,
+                    &mut replay_aliases,
+                    Some(&entry.reg_aliases),
+                    param_names,
+                    depth,
+                    out,
+                );
+            }
+            for (k, v) in replay_aliases {
+                if !v.is_empty() && (aliases.contains_key(&k) || cst.env_lookup(&k).is_some()) {
+                    aliases.entry(k).or_default().extend(v);
+                }
+            }
+        }
     }
 
     fn raw_expr_slot_origins(
@@ -3748,25 +3848,29 @@ impl<'a> Checker<'a> {
         Self::raw_expr_slot_origins(inner, aliases)
     }
 
-    fn walk_block_param_stores(
+    #[allow(clippy::too_many_arguments)]
+    fn walk_block_param_stores<'ast>(
         &self,
-        block: &Block,
+        block: &'ast Block,
         cst: &mut FnState,
         aliases: &mut std::collections::HashMap<String, HashSet<usize>>,
+        defers: &mut Vec<ParamDeferEntry<'ast>>,
         param_names: &HashSet<String>,
         depth: usize,
         out: &mut HashSet<(usize, usize)>,
     ) {
         for s in &block.stmts {
-            self.walk_stmt_param_stores(s, cst, aliases, param_names, depth, out);
+            self.walk_stmt_param_stores(s, cst, aliases, defers, param_names, depth, out);
         }
     }
 
-    fn walk_scoped_block_param_stores(
+    #[allow(clippy::too_many_arguments)]
+    fn walk_scoped_block_param_stores<'ast>(
         &self,
-        block: &Block,
+        block: &'ast Block,
         cst: &mut FnState,
         aliases: &mut std::collections::HashMap<String, HashSet<usize>>,
+        defers: &mut Vec<ParamDeferEntry<'ast>>,
         param_names: &HashSet<String>,
         depth: usize,
         out: &mut HashSet<(usize, usize)>,
@@ -3781,7 +3885,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.walk_stmt_param_stores(s, cst, aliases, param_names, depth, out);
+            self.walk_stmt_param_stores(s, cst, aliases, defers, param_names, depth, out);
         }
         cst.scopes.pop();
         for (name, entry) in outer_entries {
@@ -3796,15 +3900,42 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn walk_stmt_param_stores(
+    #[allow(clippy::too_many_arguments)]
+    fn walk_stmt_param_stores<'ast>(
         &self,
-        stmt: &Stmt,
+        stmt: &'ast Stmt,
         cst: &mut FnState,
         aliases: &mut std::collections::HashMap<String, HashSet<usize>>,
+        defers: &mut Vec<ParamDeferEntry<'ast>>,
         param_names: &HashSet<String>,
         depth: usize,
         out: &mut HashSet<(usize, usize)>,
     ) {
+        if let Stmt::Defer { call, .. } = stmt {
+            let mut calls = Vec::new();
+            if let Expr::Call { callee, args, .. } = crate::model::unwrap_parens(call) {
+                walk::expr_calls(callee, &mut calls);
+                for a in args {
+                    walk::expr_calls(&a.value, &mut calls);
+                }
+            } else {
+                walk::expr_calls(call, &mut calls);
+            }
+            for cr in &calls {
+                self.walk_call_param_stores(cr, cst, aliases, None, param_names, depth, out);
+            }
+            Self::merge_param_store_defer(
+                defers,
+                ParamDeferEntry {
+                    call,
+                    reg_cst: cst.clone(),
+                    reg_aliases: aliases.clone(),
+                    tag: ast_stmt_tag(stmt),
+                },
+            );
+            return;
+        }
+
         // 1. Nested calls inside `stmt` (including `copy(dst, src)` and transitive helper calls)
         let mut calls = Vec::new();
         if let Stmt::For {
@@ -3817,7 +3948,7 @@ impl<'a> Checker<'a> {
             walk::own_calls(stmt, &mut calls);
         }
         for cr in &calls {
-            self.walk_call_param_stores(cr, cst, aliases, param_names, depth, out);
+            self.walk_call_param_stores(cr, cst, aliases, None, param_names, depth, out);
         }
 
         // 2. Statement-specific alias & store updates
@@ -4034,11 +4165,13 @@ impl<'a> Checker<'a> {
             } => {
                 let mut branch_cst = cst.clone();
                 let mut branch_aliases = aliases.clone();
+                let mut branch_defers = defers.clone();
                 if let Some(i) = init {
                     self.walk_stmt_param_stores(
                         i,
                         &mut branch_cst,
                         &mut branch_aliases,
+                        &mut branch_defers,
                         param_names,
                         depth,
                         out,
@@ -4046,10 +4179,12 @@ impl<'a> Checker<'a> {
                 }
                 let mut then_cst = branch_cst.clone();
                 let mut then_aliases = branch_aliases.clone();
+                let mut then_defers = branch_defers.clone();
                 self.walk_scoped_block_param_stores(
                     then,
                     &mut then_cst,
                     &mut then_aliases,
+                    &mut then_defers,
                     param_names,
                     depth,
                     out,
@@ -4057,13 +4192,16 @@ impl<'a> Checker<'a> {
                 for (k, v) in then_aliases {
                     aliases.entry(k).or_default().extend(v);
                 }
+                Self::merge_param_store_defers(defers, then_defers);
                 if let Some(o) = otherwise {
                     let mut else_cst = branch_cst;
                     let mut else_aliases = branch_aliases;
+                    let mut else_defers = branch_defers;
                     self.walk_stmt_param_stores(
                         o,
                         &mut else_cst,
                         &mut else_aliases,
+                        &mut else_defers,
                         param_names,
                         depth,
                         out,
@@ -4071,6 +4209,9 @@ impl<'a> Checker<'a> {
                     for (k, v) in else_aliases {
                         aliases.entry(k).or_default().extend(v);
                     }
+                    Self::merge_param_store_defers(defers, else_defers);
+                } else {
+                    Self::merge_param_store_defers(defers, branch_defers);
                 }
             }
             Stmt::For { kind, body, .. } => {
@@ -4085,9 +4226,11 @@ impl<'a> Checker<'a> {
                     hy_syntax::ForKind::While { .. } | hy_syntax::ForKind::Infinite => {}
                 }
                 let mut head = aliases.clone();
+                let mut head_defers = defers.clone();
                 loop {
                     let mut body_cst = cst.clone();
                     let mut body_aliases = head.clone();
+                    let mut body_defers = head_defers.clone();
                     match kind {
                         hy_syntax::ForKind::Iterate { vars, expr } => {
                             let shapes = self.iterate_var_shapes(&body_cst, expr, vars.len());
@@ -4126,6 +4269,7 @@ impl<'a> Checker<'a> {
                                     cr,
                                     &body_cst,
                                     &mut body_aliases,
+                                    None,
                                     param_names,
                                     depth,
                                     out,
@@ -4138,25 +4282,40 @@ impl<'a> Checker<'a> {
                         body,
                         &mut body_cst,
                         &mut body_aliases,
+                        &mut body_defers,
                         param_names,
                         depth,
                         out,
                     );
-                    if !Self::join_scoped_param_aliases(&mut head, body_aliases, cst, &loop_bound) {
+                    let aliases_grew =
+                        Self::join_scoped_param_aliases(&mut head, body_aliases, cst, &loop_bound);
+                    let defers_grew = Self::merge_param_store_defers(&mut head_defers, body_defers);
+                    if !aliases_grew && !defers_grew {
                         break;
                     }
                 }
                 *aliases = head;
+                *defers = head_defers;
             }
             Stmt::Managed { body, .. } | Stmt::Block { block: body, .. } => {
-                self.walk_scoped_block_param_stores(body, cst, aliases, param_names, depth, out);
+                self.walk_scoped_block_param_stores(
+                    body,
+                    cst,
+                    aliases,
+                    defers,
+                    param_names,
+                    depth,
+                    out,
+                );
             }
             Stmt::Match { subject, arms, .. } => {
                 let subj_origins = self.expr_slot_origins(cst, subject, aliases);
                 let subj_shape = self.shape_of_expr(cst, subject);
+                let base_defers = defers.clone();
                 for arm in arms {
                     let mut arm_cst = cst.clone();
                     let mut arm_aliases = aliases.clone();
+                    let mut arm_defers = base_defers.clone();
                     if let hy_syntax::MatchPattern::Path {
                         binding: Some(bname),
                         ..
@@ -4185,6 +4344,7 @@ impl<'a> Checker<'a> {
                         &arm.body,
                         &mut arm_cst,
                         &mut arm_aliases,
+                        &mut arm_defers,
                         param_names,
                         depth,
                         out,
@@ -4197,22 +4357,38 @@ impl<'a> Checker<'a> {
                         _ => HashSet::new(),
                     };
                     Self::join_scoped_param_aliases(aliases, arm_aliases, cst, &arm_bound);
+                    Self::merge_param_store_defers(defers, arm_defers);
                 }
             }
             Stmt::Select { arms, .. } => {
+                let base_defers = defers.clone();
                 for arm in arms {
                     let mut arm_cst = cst.clone();
                     let mut arm_aliases = aliases.clone();
+                    let mut arm_defers = base_defers.clone();
                     self.walk_scoped_block_param_stores(
                         &arm.body,
                         &mut arm_cst,
                         &mut arm_aliases,
+                        &mut arm_defers,
                         param_names,
                         depth,
                         out,
                     );
                     Self::join_scoped_param_aliases(aliases, arm_aliases, cst, &HashSet::new());
+                    Self::merge_param_store_defers(defers, arm_defers);
                 }
+            }
+            Stmt::Return { .. } => {
+                let mut ret_aliases = aliases.clone();
+                self.replay_param_store_defers(
+                    defers,
+                    cst,
+                    &mut ret_aliases,
+                    param_names,
+                    depth,
+                    out,
+                );
             }
             _ => {}
         }
@@ -4240,11 +4416,13 @@ impl<'a> Checker<'a> {
         grew
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_call_param_stores(
         &self,
         cr: &CallRef,
         cst: &FnState,
         aliases: &mut std::collections::HashMap<String, HashSet<usize>>,
+        arg_aliases: Option<&std::collections::HashMap<String, HashSet<usize>>>,
         param_names: &HashSet<String>,
         depth: usize,
         out: &mut HashSet<(usize, usize)>,
@@ -4266,8 +4444,9 @@ impl<'a> Checker<'a> {
                 if !elem_shares {
                     return;
                 }
-                let dst_slots = Self::raw_expr_slot_origins(&dst.value, aliases);
-                let src_slots = Self::raw_expr_slot_origins(&src.value, aliases);
+                let eval_arg_aliases = arg_aliases.unwrap_or(aliases);
+                let dst_slots = Self::raw_expr_slot_origins(&dst.value, eval_arg_aliases);
+                let src_slots = Self::raw_expr_slot_origins(&src.value, eval_arg_aliases);
                 for d in &dst_slots {
                     for s in &src_slots {
                         if d != s {
@@ -4309,8 +4488,9 @@ impl<'a> Checker<'a> {
                     || matches!(arg_shape, TypeShape::Unknown)
                     || self.expr_carries_borrow(cst, arg);
                 if elem_shares {
-                    let dst_slots = Self::raw_expr_slot_origins(base, aliases);
-                    let src_slots = Self::raw_expr_slot_origins(arg, aliases);
+                    let eval_arg_aliases = arg_aliases.unwrap_or(aliases);
+                    let dst_slots = Self::raw_expr_slot_origins(base, eval_arg_aliases);
+                    let src_slots = Self::raw_expr_slot_origins(arg, eval_arg_aliases);
                     for d in &dst_slots {
                         for s in &src_slots {
                             if d != s {
@@ -4332,9 +4512,10 @@ impl<'a> Checker<'a> {
         }
         let Some((sub_slots, sub_body)) = (depth < 4).then(|| self.resolve_callee_slots_and_body(cst, cr)).flatten() else {
             if depth >= 4 || self.is_opaque_interproc_call(cst, cr.callee) {
-                let mut s_all: Vec<usize> = cr.args.iter().flat_map(|a| self.expr_slot_origins(cst, &a.value, aliases)).collect();
+                let eval_arg_aliases = arg_aliases.unwrap_or(aliases);
+                let mut s_all: Vec<usize> = cr.args.iter().flat_map(|a| self.expr_slot_origins(cst, &a.value, eval_arg_aliases)).collect();
                 if let Expr::Field { base, .. } = crate::model::unwrap_parens(cr.callee) {
-                    s_all.extend(self.expr_slot_origins(cst, base, aliases));
+                    s_all.extend(self.expr_slot_origins(cst, base, eval_arg_aliases));
                 }
                 for &d in &s_all { for &s in &s_all { if d != s { out.insert((d, s)); } } }
             }
@@ -4358,13 +4539,17 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let dst_slots = match dst_src {
-                CalleeSlotSource::Arg(dst_expr) => self.expr_slot_origins(cst, dst_expr, aliases),
+                CalleeSlotSource::Arg(dst_expr) => {
+                    self.expr_slot_origins(cst, dst_expr, arg_aliases.unwrap_or(aliases))
+                }
                 CalleeSlotSource::OuterBinding(name) => {
                     aliases.get(name).cloned().unwrap_or_default()
                 }
             };
             let src_slots = match src_src {
-                CalleeSlotSource::Arg(src_expr) => self.expr_slot_origins(cst, src_expr, aliases),
+                CalleeSlotSource::Arg(src_expr) => {
+                    self.expr_slot_origins(cst, src_expr, arg_aliases.unwrap_or(aliases))
+                }
                 CalleeSlotSource::OuterBinding(name) => {
                     aliases.get(name).cloned().unwrap_or_default()
                 }
