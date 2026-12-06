@@ -888,6 +888,7 @@ impl<'a> Checker<'a> {
     fn closure_writes_captured(&self, st: &FnState, params: &[hy_syntax::Param], results: &[hy_syntax::FnResult], body: &hy_syntax::Block, seeded: Option<Seed>) -> Option<Orig> {
         let (mut init, dep, esc_span, seed_origins, strict, mut sa, frames) = seeded.unwrap_or_else(|| (HashMap::new(), 0, fn_span(params, results, body), Vec::new(), false, self.enclosing_fn(body.span).map_or_else(|| StateAt::new(st.clone()), |ef| self.state_at(ef, Some(body.span))), Vec::new()));
         self.push_fn_sig(&mut sa, params, results, Some(&mut init)); let (mut scopes, mut local_fns) = (vec![init], HashMap::<String, LocalFn<'_>>::new());
+        let mut deferred: Vec<(LocalFn<'_>, &[hy_syntax::CallArg], Vec<ScopeMap>, StateAt)> = Vec::new();
         let map_hit = |origs: Origs| origs.into_iter().find_map(|o| seed_origins.iter().find_map(|(k, v)| (*k == o).then(|| v.clone())).or_else(|| (!strict && !span_contains(esc_span, o.1)).then_some(o)));
         let classify = |val: Option<&Expr>, sc: &ScopeMap, sa: &StateAt| -> Option<(Orig, bool)> {
             let e = unwrap_parens_and_move(val?); let (sh, (inner, is_addr)) = (self.shape_of_expr(&sa.st, e), match crate::model::as_addr_of(e) { Some(op) => (unwrap_parens_and_move(op), true), None => (e, false) });
@@ -898,6 +899,53 @@ impl<'a> Checker<'a> {
             }
             let mut os = Vec::new(); if is_addr { self.collect_addr_origins(sa, inner, &mut os); } else { self.collect_shared_origins(sa, e, &mut os); } Some((map_hit(os)?, is_addr || matches!(sh, TypeShape::Pointer(_))))
         };
+        let replay_deferred = |exit_sa: &StateAt, exit_scopes: &[ScopeMap], deferred: &[(LocalFn<'_>, &[hy_syntax::CallArg], Vec<ScopeMap>, StateAt)]| -> Option<Orig> {
+            if deferred.is_empty() { return None; }
+            let mut cur_sa = exit_sa.clone();
+            let mut cur_scopes = exit_scopes.to_vec();
+            for ((ps, rs, bd, dscs, def_sa), dargs, reg_scopes, reg_sa) in deferred.iter().rev() {
+                if let Some(hit) = self.call_fnlit_mutates_captured(&cur_sa, ps, rs, bd, dscs, def_sa, dargs, &cur_scopes, Some((reg_sa, reg_scopes)), dep, esc_span, &seed_origins, strict, &frames) {
+                    return Some(hit);
+                }
+                let mut shadowed: HashSet<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+                for r in *rs { if let Some(n) = r.name.as_deref() { shadowed.insert(n); } }
+                let mut body_sa = def_sa.clone();
+                body_sa.merge_decls(&cur_sa, None);
+                let mut body_scopes = dscs.clone();
+                let sb = def_sa.orig.len().saturating_sub(dscs.len());
+                if let Some(top) = body_scopes.last_mut() {
+                    for (k, v) in top.iter_mut() {
+                        if v.is_none() {
+                            if let Some((d, dsp)) = def_sa.orig.iter().enumerate().rev().find_map(|(i, m)| m.get(k).map(|(sp, _)| (i, *sp))) {
+                                if d >= sb && cur_sa.orig.get(d).and_then(|m| m.get(k)).is_some_and(|(od, _)| *od == dsp) {
+                                    if let Some(Some(t)) = cur_scopes.get(d - sb).and_then(|m| m.get(k)) { *v = Some(t.clone()); }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ds, _) in &crate::walk::flatten(bd).stmts {
+                    match ds {
+                        Stmt::Local(l) => for n in &l.names { shadowed.insert(n.as_str()); },
+                        Stmt::Assign { targets, op: hy_syntax::AssignOp::Assign, values, .. } => {
+                            for (i, t) in targets.iter().enumerate() {
+                                let Some(root) = place_root(t) else { continue };
+                                if shadowed.contains(root) || !cur_scopes.last().is_some_and(|m| m.contains_key(root)) { continue; }
+                                let v = values.get(i).or_else(|| values.first());
+                                if let Some(info) = classify(v, body_scopes.last().unwrap(), &body_sa) {
+                                    for sm in cur_scopes.iter_mut().rev().take_while(|sm| sm.contains_key(root)) { sm.insert(root.to_string(), Some(info.clone())); }
+                                }
+                                let sh = self.place_shape(&body_sa.st, t).or_else(|| v.map(|e| self.shape_of_expr(&body_sa.st, e))).unwrap_or(TypeShape::Unknown);
+                                let os = self.rhs_origs(&body_sa, v, &sh);
+                                if !os.is_empty() { cur_sa.assign_orig(root, os, true); }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        };
         let flat = crate::walk::flatten(body);
         for (stmt, idx) in &flat.stmts {
             for ev in flat.events.get(idx).into_iter().flatten() { match ev {
@@ -907,6 +955,22 @@ impl<'a> Checker<'a> {
                 crate::walk::ScopeEvent::MatchBind { name, subject } => { let info = classify(Some(subject), scopes.last().unwrap(), &sa); self.bind_match_subj(&mut sa, name, subject); scopes.last_mut().unwrap().insert((*name).to_string(), info); }
                 _ => {}
             } }
+            if let Stmt::Defer { call, .. } = stmt {
+                if let Some((callee, args)) = unwrap_defer_call(call) {
+                    let deferred_fn = match unwrap_parens(callee) {
+                        Expr::FnLit { params, results, body, .. } => Some((params.as_slice(), results.as_slice(), body, scopes.clone(), sa.clone())),
+                        Expr::Ident { name, .. } => local_fns.get(name.as_str()).cloned(),
+                        _ => None,
+                    };
+                    if let Some(lfn) = deferred_fn {
+                        let mut eager_calls = Vec::new();
+                        for a in args { crate::walk::expr_calls(&a.value, &mut eager_calls); }
+                        for cr in eager_calls { if let Some(hit) = self.call_mutates_captured(&sa, cr.callee, cr.args, &scopes, &local_fns, dep, esc_span, &seed_origins, strict, &frames) { return Some(hit); } }
+                        deferred.push((lfn, args, scopes.clone(), sa.clone()));
+                        continue;
+                    }
+                }
+            }
             let mut calls = Vec::new(); crate::walk::own_calls(stmt, &mut calls); if let Stmt::For { kind: ForKind::Iterate { expr, .. }, .. } = stmt { crate::walk::expr_calls(expr, &mut calls); }
             for cr in calls { if let Some(hit) = self.call_mutates_captured(&sa, cr.callee, cr.args, &scopes, &local_fns, dep, esc_span, &seed_origins, strict, &frames) { return Some(hit); } }
             match stmt {
@@ -933,10 +997,42 @@ impl<'a> Checker<'a> {
                     self.bind_assign_origs(&mut sa, targets, *op, values, *span, flat.in_loop(*idx));
                 }
                 Stmt::For { kind, span, .. } => self.bind_for_kind(&mut sa, kind, *span, Some(scopes.last_mut().unwrap())),
+                Stmt::Return { .. } => if let Some(hit) = replay_deferred(&sa, &scopes, &deferred) { return Some(hit); },
                 _ => {}
             }
         }
-        None
+        replay_deferred(&sa, &scopes, &deferred)
+    }
+    fn call_arg_val(&self, sa: &StateAt, sc: &ScopeMap, a: &hy_syntax::CallArg, pty: &hy_syntax::TypeExpr, dep: usize, esc_span: Span, seed_origins: &[(Orig, Orig)], strict: bool, frames: &[CallerFrame]) -> Option<(Orig, bool)> {
+        let map_hit = |origs: Origs| origs.into_iter().find_map(|o| seed_origins.iter().find_map(|(k, v)| (*k == o).then(|| v.clone())).or_else(|| (!strict && !span_contains(esc_span, o.1)).then_some(o)));
+        let ref_of = |e: &Expr| -> Option<Orig> {
+            let b = unwrap_parens_and_move(e);
+            if let Some(r) = b.root_ident() {
+                return (r != "_").then(|| match sc.get(r) {
+                    Some(Some((c, wp))) if !strict || *wp || { if let Expr::Slice { base, .. } = b { if matches!(self.shape_of_expr(&sa.st, base), TypeShape::Array(_)) { return self.expr_traverses_shared(&sa.st, base).then(|| c.clone()); } } self.may_share_or_unk(&self.shape_of_expr(&sa.st, b)) || self.expr_traverses_shared(&sa.st, b) } => Some(c.clone()),
+                    Some(_) => None, None => map_hit(sa.lookup_orig(self, r)),
+                }).flatten();
+            }
+            let mut os = Vec::new(); self.collect_shared_origins(sa, b, &mut os); map_hit(os)
+        };
+        let (psh, v) = (self.shape_of_type(pty), unwrap_parens_and_move(&a.value));
+        match self.may_share_or_unk(&psh).then(|| crate::model::as_addr_of(v))? {
+            Some(op) => { let op = unwrap_parens_and_move(op); let c = if let Some(r) = op.root_ident() { if r == "_" { return None; } match sc.get(r) { Some(Some((c, wp))) => (*wp || self.may_share_or_unk(&self.shape_of_expr(&sa.st, op)) || self.expr_traverses_shared(&sa.st, op)).then(|| c.clone())?, Some(None) => return None, None => map_hit(sa.lookup_orig(self, r))? } } else { map_hit(self.recv_root_origs(sa, v))? }; Some((c, true)) }
+            None if matches!(psh, TypeShape::Closure) => Some((match v { Expr::FnLit { params, results, body, .. } => { let mut fsc = sc.clone(); for p in params { fsc.insert(p.name.clone(), None); } self.closure_writes_captured(&sa.st, params, results, body, Some((fsc, dep + 1, esc_span, seed_origins.to_vec(), strict, sa.clone(), frames.to_vec()))) } _ => self.resolve_esc_hits(sa, Some(v.span()), v, &[], dep + 1, Some(esc_span), seed_origins, strict, frames) }?, false)),
+            None => Some((ref_of(v)?, matches!(psh, TypeShape::Pointer(_)) || matches!(self.shape_of_expr(&sa.st, v), TypeShape::Pointer(_)))),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn call_fnlit_mutates_captured(&self, sa: &StateAt, ps: &[hy_syntax::Param], rs: &[hy_syntax::FnResult], bd: &hy_syntax::Block, dscs: &[ScopeMap], def_sa: &StateAt, args: &[hy_syntax::CallArg], scopes: &[ScopeMap], arg_ctx: Option<(&StateAt, &[ScopeMap])>, dep: usize, esc_span: Span, seed_origins: &[(Orig, Orig)], strict: bool, frames: &[CallerFrame]) -> Option<Orig> {
+        if dep >= 4 { return None; }
+        let (arg_sa, arg_scopes) = arg_ctx.unwrap_or((sa, scopes));
+        let arg_sc = arg_scopes.last().unwrap();
+        let (mut fsc, mut fso, mut msa, mut fargs, sb) = (dscs.last().cloned().unwrap_or_default(), seed_origins.to_vec(), def_sa.clone(), Vec::new(), def_sa.orig.len() - dscs.len());
+        msa.merge_decls(sa, None);
+        for (k, v) in &mut fsc { if v.is_none() { if let Some((d, dsp)) = def_sa.orig.iter().enumerate().rev().find_map(|(i, m)| m.get(k).map(|(sp, _)| (i, *sp))) { if d >= sb && sa.orig.get(d).and_then(|m| m.get(k)).is_some_and(|(od, _)| *od == dsp) { if let Some(Some(t)) = scopes.get(d - sb).and_then(|m| m.get(k)) { *v = Some(t.clone()); } } } } }
+        for (i, p) in ps.iter().enumerate() { let mapped = args.get(i).and_then(|a| self.call_arg_val(arg_sa, arg_sc, a, &p.ty, dep, esc_span, seed_origins, strict, frames)); let pk = (p.name.clone(), p.span); fso.retain(|(k, _)| *k != pk); if let Some((ref c, _)) = mapped { fso.push((pk, c.clone())); } fsc.insert(p.name.clone(), mapped); if let Some(a) = args.get(i) { fargs.push((p.name.clone(), a.value.clone())); } }
+        let mut nfr = frames.to_vec(); nfr.push(CallerFrame { args: fargs, sa: arg_sa.clone(), esc_span: Some(esc_span), seed_origins: seed_origins.to_vec(), strict, is_decl: false });
+        self.closure_writes_captured(&def_sa.st, ps, rs, bd, Some((fsc, dep + 1, esc_span, fso, strict, msa, nfr)))
     }
     fn call_mutates_captured<'b>(&self, sa: &StateAt, callee: &Expr, args: &[hy_syntax::CallArg], scopes: &[ScopeMap], local_fns: &HashMap<String, LocalFn<'b>>, dep: usize, esc_span: Span, seed_origins: &[(Orig, Orig)], strict: bool, frames: &[CallerFrame]) -> Option<Orig> {
         let sc = scopes.last().unwrap();
@@ -961,32 +1057,17 @@ impl<'a> Checker<'a> {
         }
         if dep >= 4 { return None; }
         let esc_at = |e: &Expr| self.resolve_esc_hits(sa, Some(e.span()), e, &[], dep + 1, Some(esc_span), seed_origins, strict, frames);
-        let arg_val = |a: &hy_syntax::CallArg, pty: &hy_syntax::TypeExpr| -> Option<(Orig, bool)> {
-            let (psh, v) = (self.shape_of_type(pty), unwrap_parens_and_move(&a.value));
-            match self.may_share_or_unk(&psh).then(|| crate::model::as_addr_of(v))? {
-                Some(op) => { let op = unwrap_parens_and_move(op); let c = if let Some(r) = op.root_ident() { if r == "_" { return None; } match sc.get(r) { Some(Some((c, wp))) => (*wp || self.may_share_or_unk(&self.shape_of_expr(&sa.st, op)) || self.expr_traverses_shared(&sa.st, op)).then(|| c.clone())?, Some(None) => return None, None => map_hit(sa.lookup_orig(self, r))? } } else { map_hit(self.recv_root_origs(sa, v))? }; Some((c, true)) }
-                None if matches!(psh, TypeShape::Closure) => Some((match v { Expr::FnLit { params, results, body, .. } => { let mut fsc = sc.clone(); for p in params { fsc.insert(p.name.clone(), None); } self.closure_writes_captured(&sa.st, params, results, body, Some((fsc, dep + 1, esc_span, seed_origins.to_vec(), strict, sa.clone(), frames.to_vec()))) } _ => esc_at(v) }?, false)),
-                None => Some((ref_of(v)?, matches!(psh, TypeShape::Pointer(_)) || matches!(self.shape_of_expr(&sa.st, v), TypeShape::Pointer(_)))),
-            }
-        };
         let call_decl = |d: &hy_syntax::FnDecl, recv: Option<(&hy_syntax::Receiver, &Expr, Option<(Orig, bool)>)>| -> Option<Orig> {
             let body = d.body.as_ref()?; let (mut seed, mut fso, mut fargs) = (HashMap::new(), Vec::new(), Vec::new());
             if let Some((r, b, m)) = recv { if let Some((ref c, _)) = m { fso.push(((r.name.clone(), r.ty.span()), c.clone())); } seed.insert(r.name.clone(), m); fargs.push((r.name.clone(), b.clone())); } else if let Some(r) = &d.receiver { seed.insert(r.name.clone(), None); }
-            for (i, p) in d.params.iter().enumerate() { let m = args.get(i).and_then(|a| arg_val(a, &p.ty)); if let Some((ref c, _)) = m { fso.push(((p.name.clone(), p.span), c.clone())); } seed.insert(p.name.clone(), m); if let Some(a) = args.get(i) { fargs.push((p.name.clone(), a.value.clone())); } }
+            for (i, p) in d.params.iter().enumerate() { let m = args.get(i).and_then(|a| self.call_arg_val(sa, sc, a, &p.ty, dep, esc_span, seed_origins, strict, frames)); if let Some((ref c, _)) = m { fso.push(((p.name.clone(), p.span), c.clone())); } seed.insert(p.name.clone(), m); if let Some(a) = args.get(i) { fargs.push((p.name.clone(), a.value.clone())); } }
             if fso.is_empty() && !d.params.iter().any(|p| self.may_share_or_unk(&self.shape_of_type(&p.ty))) && !d.receiver.as_ref().is_some_and(|r| r.is_pointer || self.may_share_or_unk(&self.shape_of_type(&r.ty))) { return None; }
             let mut nfr = frames.to_vec(); nfr.push(CallerFrame { args: fargs, sa: sa.clone(), esc_span: Some(esc_span), seed_origins: seed_origins.to_vec(), strict, is_decl: true });
             self.closure_writes_captured(&FnState::default(), &d.params, &d.results, body, Some((seed, dep + 1, fn_span(&d.params, &d.results, body), fso, true, self.state_at_decl_base(d), nfr)))
         };
-        let call_fnlit = |ps: &[hy_syntax::Param], rs: &[hy_syntax::FnResult], bd: &hy_syntax::Block, dscs: &[ScopeMap], def_sa: &StateAt| {
-            let (mut fsc, mut fso, mut msa, mut fargs, sb) = (dscs.last().cloned().unwrap_or_default(), seed_origins.to_vec(), def_sa.clone(), Vec::new(), def_sa.orig.len() - dscs.len()); msa.merge_decls(sa, None);
-            for (k, v) in &mut fsc { if v.is_none() { if let Some((d, dsp)) = def_sa.orig.iter().enumerate().rev().find_map(|(i, m)| m.get(k).map(|(sp, _)| (i, *sp))) { if d >= sb && sa.orig.get(d).and_then(|m| m.get(k)).is_some_and(|(od, _)| *od == dsp) { if let Some(Some(t)) = scopes.get(d - sb).and_then(|m| m.get(k)) { *v = Some(t.clone()); } } } } }
-            for (i, p) in ps.iter().enumerate() { let mapped = args.get(i).and_then(|a| arg_val(a, &p.ty)); let pk = (p.name.clone(), p.span); fso.retain(|(k, _)| *k != pk); if let Some((ref c, _)) = mapped { fso.push((pk, c.clone())); } fsc.insert(p.name.clone(), mapped); if let Some(a) = args.get(i) { fargs.push((p.name.clone(), a.value.clone())); } }
-            let mut nfr = frames.to_vec(); nfr.push(CallerFrame { args: fargs, sa: sa.clone(), esc_span: Some(esc_span), seed_origins: seed_origins.to_vec(), strict, is_decl: false });
-            self.closure_writes_captured(&def_sa.st, ps, rs, bd, Some((fsc, dep + 1, esc_span, fso, strict, msa, nfr)))
-        };
         match unwrap_parens(callee) {
             Expr::Ident { name, .. } if !sc.contains_key(name.as_str()) && self.lookup_binding(&sa.st, name).is_none() => call_decl(*self.fns.get(name.as_str()).or_else(|| self.fns.get(Self::base_named_type_str(name)))?, None),
-            Expr::Ident { name, .. } => local_fns.get(name.as_str()).and_then(|(ps, rs, bd, dscs, dsa)| call_fnlit(ps, rs, bd, dscs, dsa)).or_else(|| sc.get(name.as_str()).and_then(|e| e.as_ref().filter(|_| matches!(self.shape_of_expr(&sa.st, callee), TypeShape::Closure)).map(|(c, _)| c.clone()))).or_else(|| esc_at(callee)),
+            Expr::Ident { name, .. } => local_fns.get(name.as_str()).and_then(|(ps, rs, bd, dscs, dsa)| self.call_fnlit_mutates_captured(sa, ps, rs, bd, dscs, dsa, args, scopes, None, dep, esc_span, seed_origins, strict, frames)).or_else(|| sc.get(name.as_str()).and_then(|e| e.as_ref().filter(|_| matches!(self.shape_of_expr(&sa.st, callee), TypeShape::Closure)).map(|(c, _)| c.clone()))).or_else(|| esc_at(callee)),
             Expr::Field { base, name, .. } => {
                 let b = unwrap_parens_and_move(base);
                 if let Some((d, ptr_r, vsh)) = self.resolve_method_decl(&sa.st, b, name) {
@@ -996,7 +1077,7 @@ impl<'a> Checker<'a> {
                 }
                 esc_at(callee)
             }
-            Expr::FnLit { params, results, body, .. } => call_fnlit(params, results, body, scopes, sa),
+            Expr::FnLit { params, results, body, .. } => self.call_fnlit_mutates_captured(sa, params, results, body, scopes, sa, args, scopes, None, dep, esc_span, seed_origins, strict, frames),
             _ => esc_at(callee),
         }
     }
@@ -1146,14 +1227,71 @@ impl<'a> Checker<'a> {
                 }
                 for (ef, params, results, body, decl_recv) in targets {
                     let cfn_sp = fn_span(params, results, body);
-                    for (s, _) in crate::walk::flatten(body).stmts {
+                    let bflat = crate::walk::flatten(body);
+                    for (s, _) in &bflat.stmts {
                         let Stmt::Return { values, span: rspan } = s else { continue };
                         let (mut chits, mut r_sa) = (Vec::new(), self.state_at(ef, Some(*rspan))); if decl_recv.is_none() { r_sa.merge_decls(sa, Some(cfn_sp)); }
                         if !values.is_empty() {
-                            let (rv, rp) = if values.len() == 1 && results.len() > 1 && matches!(proj.first(), Some(Proj::Tuple(_))) { (&values[0], proj) } else { let Some(v) = values.get(t_idx) else { continue }; (v, sub_proj) };
-                            if let (None, Expr::Ident { name, .. }) = (decl_recv, unwrap_parens_and_move(rv)) { if let Some((i, _)) = params.iter().enumerate().find(|(_, p)| r_sa.lookup_orig(self, name).contains(&(p.name.clone(), p.span))) { if let Some(a) = args.get(i) { self.expr_method_escape(sa, cspan, &a.value, rp, dep + 1, octx, seen, out); } continue; } }
-                            self.expr_method_escape(&r_sa, Some(*rspan), rv, rp, dep + 1, None, &mut HashSet::new(), &mut chits);
-                        } else if let Some(rn) = results.get(t_idx).and_then(|r| r.name.as_deref()) { self.flow_var_in_fn(&r_sa, ef, *rspan, rn, sub_proj, dep + 1, None, &mut HashSet::new(), &mut chits); }
+                            if let Some((rv, rp)) = if values.len() == 1 && results.len() > 1 && matches!(proj.first(), Some(Proj::Tuple(_))) { Some((&values[0], proj)) } else { values.get(t_idx).map(|v| (v, sub_proj)) } {
+                                if let (None, Expr::Ident { name, .. }) = (decl_recv, unwrap_parens_and_move(rv)) {
+                                    if let Some((i, _)) = params.iter().enumerate().find(|(_, p)| r_sa.lookup_orig(self, name).contains(&(p.name.clone(), p.span))) {
+                                        if let Some(a) = args.get(i) { self.expr_method_escape(sa, cspan, &a.value, rp, dep + 1, octx, seen, out); }
+                                    } else {
+                                        self.expr_method_escape(&r_sa, Some(*rspan), rv, rp, dep + 1, None, &mut HashSet::new(), &mut chits);
+                                    }
+                                } else {
+                                    self.expr_method_escape(&r_sa, Some(*rspan), rv, rp, dep + 1, None, &mut HashSet::new(), &mut chits);
+                                }
+                            }
+                        } else if let Some(rn) = results.get(t_idx).and_then(|r| r.name.as_deref()) {
+                            self.flow_var_in_fn(&r_sa, ef, *rspan, rn, sub_proj, dep + 1, None, &mut HashSet::new(), &mut chits);
+                        }
+                        if let Some(rn) = results.get(t_idx).and_then(|r| r.name.as_deref()).filter(|&n| n != "_") {
+                            for (ds, _) in &bflat.stmts {
+                                let Stmt::Defer { call, .. } = ds else { continue };
+                                let mut dfls = Vec::new();
+                                crate::walk::own_fnlits(ds, &mut dfls);
+                                if let Some((callee, _)) = unwrap_defer_call(call) {
+                                    if let Expr::Ident { name, .. } = unwrap_parens_and_move(callee) {
+                                        let mut fdefs = Vec::new();
+                                        let _ = Self::collect_reaching(&body.stmts, Some(ds.span()), name, &[], 0, &mut fdefs);
+                                        for (fv, _, _) in fdefs {
+                                            if let fl @ Expr::FnLit { .. } = unwrap_parens_and_move(fv) {
+                                                dfls.push(fl);
+                                            }
+                                        }
+                                    }
+                                }
+                                for fl in dfls {
+                                    let Expr::FnLit { params: dp, results: dr, body: db, .. } = fl else { continue };
+                                    if dp.iter().any(|p| p.name == rn) || dr.iter().any(|r| r.name.as_deref() == Some(rn)) {
+                                        continue;
+                                    }
+                                    let mut d_defs = Vec::new();
+                                    let _ = Self::collect_reaching(&db.stmts, None, rn, sub_proj, 3, &mut d_defs);
+                                    for (drv, drsp, drp) in d_defs {
+                                        let mut d_sa = self.state_at(ef, Some(ds.span()));
+                                        if decl_recv.is_none() {
+                                            d_sa.merge_decls(sa, Some(cfn_sp));
+                                        }
+                                        for (lm, om) in d_sa.orig.iter_mut().zip(&r_sa.orig) {
+                                            for (k, (dsp, os)) in lm {
+                                                if let Some((od, r_os)) = om.get(k) {
+                                                    if od == dsp {
+                                                        let mut ordered: Origs = r_os.iter().filter(|o| !span_contains(body.span, o.1)).cloned().collect();
+                                                        extend_origs(&mut ordered, r_os.iter().cloned());
+                                                        *os = ordered;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        self.push_fn_sig(&mut d_sa, dp, dr, None);
+                                        self.bind_block_at(&mut d_sa, db, drsp);
+                                        self.expr_method_escape(&d_sa, Some(drsp), drv, &drp, dep + 1, None, &mut HashSet::new(), &mut chits);
+                                    }
+                                }
+                            }
+                        }
                         for hit in chits { match hit {
                             EscapeHit::Param(pn, rem) => if let Some((_, b)) = decl_recv.and_then(|(r, rb)| r.zip(rb).filter(|(r, _)| r.name == pn)) { self.expr_method_escape(sa, cspan, b, &rem, dep + 1, octx, seen, out); } else if let Some((i, _)) = params.iter().enumerate().find(|(_, p)| p.name == pn) { if let Some(a) = args.get(i) { self.expr_method_escape(sa, cspan, &a.value, &rem, dep + 1, octx, seen, out); } } else if decl_recv.is_none() { push_hit(out, EscapeHit::Param(pn, rem)); },
                             EscapeHit::Root((pn, psp)) => if let Some((r, b)) = decl_recv.and_then(|(r, rb)| r.zip(rb).filter(|(r, _)| r.name == pn && r.ty.span() == psp)) { if r.is_pointer || matches!(self.resolve_type_alias(&r.ty), hy_syntax::TypeExpr::Pointer { .. }) || self.may_share_or_unk(&peel_ptr(self.shape_of_expr(&sa.st, b))) { for ro in self.recv_root_origs(sa, b) { push_hit(out, EscapeHit::Root(ro)); } } } else if let Some((i, p)) = params.iter().enumerate().find(|(_, p)| p.name == pn && p.span == psp) { if self.may_share_or_unk(&self.shape_of_type(&p.ty)) { if let Some(a) = args.get(i) { for ro in self.recv_root_origs(sa, &a.value) { push_hit(out, EscapeHit::Root(ro)); } } } } else if decl_recv.is_none() && !span_contains(cfn_sp, psp) { push_hit(out, EscapeHit::Root((pn, psp))); },
@@ -1249,6 +1387,11 @@ impl StateAt {
 fn extend_origs(out: &mut Origs, os: impl IntoIterator<Item = Orig>) { for o in os { if !out.contains(&o) { out.push(o); } } }
 fn push_hit(out: &mut Vec<EscapeHit>, h: EscapeHit) { if !out.contains(&h) { out.push(h); } }
 fn fn_span(ps: &[hy_syntax::Param], rs: &[hy_syntax::FnResult], b: &hy_syntax::Block) -> Span { ps.iter().map(|p| p.span).chain(rs.iter().map(|r| r.ty.span())).fold(b.span, Span::to) }
+fn unwrap_defer_call(call: &Expr) -> Option<(&Expr, &[hy_syntax::CallArg])> {
+    let mut e = unwrap_parens(call);
+    if let Expr::Try { operand, .. } = e { e = unwrap_parens(operand); }
+    match e { Expr::Call { callee, args, .. } => Some((callee, args)), _ => None }
+}
 fn prepend_proj(h: Proj, tail: &[Proj]) -> Vec<Proj> { let mut v = Vec::with_capacity(tail.len() + 1); v.push(h); v.extend_from_slice(tail); v }
 fn place_steps(mut p: &Place) -> Option<Vec<Proj>> { let mut s = Vec::new(); loop { match &p.kind { PlaceKind::Ident(_) => { s.reverse(); return Some(s); } PlaceKind::Field { base, name } => { s.push(Proj::Field(name.clone())); p = base; } PlaceKind::Index { base, index } => { s.push(Proj::Index(const_idx(index))); p = base; } PlaceKind::AddrOf { base } => p = base } } }
 fn peel_ptr(mut sh: TypeShape) -> TypeShape { while let TypeShape::Pointer(i) = sh { sh = *i; } sh }
