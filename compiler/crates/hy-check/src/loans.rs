@@ -1077,6 +1077,7 @@ impl<'a> Checker<'a> {
         let flat = walk::flatten(block);
         let mut alias_stack: Vec<HashSet<String>> = vec![[param.to_string()].into_iter().collect()];
         let mut locals_stack: Vec<HashSet<String>> = vec![HashSet::new()];
+        let mut deferred_fnlits: Vec<&Expr> = Vec::new();
         for (stmt, idx) in &flat.stmts {
             if let Some(evs) = flat.events.get(idx) {
                 for ev in evs {
@@ -1108,6 +1109,25 @@ impl<'a> Checker<'a> {
                 }
             }
 
+            if let Stmt::Defer { call, .. } = stmt {
+                if let Expr::Call { callee, args, .. } = crate::model::unwrap_parens(call) {
+                    let inner_callee = crate::model::unwrap_parens(callee);
+                    if matches!(inner_callee, Expr::FnLit { .. }) {
+                        let mut arg_calls = Vec::new();
+                        for a in args {
+                            walk::expr_calls(&a.value, &mut arg_calls);
+                        }
+                        for cr in &arg_calls {
+                            if alias_stack.last().unwrap().iter().any(|p| self.call_mutates_param(cr, p, depth)) {
+                                return true;
+                            }
+                        }
+                        deferred_fnlits.push(inner_callee);
+                        continue;
+                    }
+                }
+            }
+
             // Check if stmt mutates any active alias of param
             match stmt {
                 Stmt::Assign { targets, values, .. } => {
@@ -1135,6 +1155,11 @@ impl<'a> Checker<'a> {
                     // issue #490's make_mutator shape)
                     for v in values {
                         if alias_stack.last().unwrap().iter().any(|p| self.expr_fnlit_mutates_param(v, p, depth)) {
+                            return true;
+                        }
+                    }
+                    for fnlit in deferred_fnlits.iter().rev() {
+                        if alias_stack.last().unwrap().iter().any(|p| self.expr_fnlit_mutates_param(fnlit, p, depth)) {
                             return true;
                         }
                     }
@@ -1180,6 +1205,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for fnlit in deferred_fnlits.iter().rev() {
+            if alias_stack.last().unwrap().iter().any(|p| self.expr_fnlit_mutates_param(fnlit, p, depth)) {
+                return true;
             }
         }
         false
@@ -1403,6 +1433,8 @@ impl<'a> Checker<'a> {
         let mut locals_stack: Vec<HashSet<String>> = vec![HashSet::new()];
         let mut match_aliases: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
+        let mut deferred_fnlits: Vec<(&[hy_syntax::Param], &[hy_syntax::FnResult], &Block)> =
+            Vec::new();
 
         let resolve = |raw: &str,
                        aliases: &std::collections::HashMap<String, String>,
@@ -1462,21 +1494,63 @@ impl<'a> Checker<'a> {
             let current_aliases = alias_stack.last_mut().unwrap();
             let current_locals = locals_stack.last_mut().unwrap();
 
+            if let Stmt::Defer { call, .. } = stmt {
+                if let Expr::Call { callee, args, .. } = unwrap_parens(call) {
+                    if let Expr::FnLit {
+                        params: fp,
+                        results: fr,
+                        body: fb,
+                        ..
+                    } = unwrap_parens(callee)
+                    {
+                        deferred_fnlits.push((fp.as_slice(), fr.as_slice(), fb));
+                        for a in args {
+                            let mut roots = Vec::new();
+                            collect_ref_roots(&a.value, &mut roots);
+                            let mut inner_calls = Vec::new();
+                            walk::expr_calls(&a.value, &mut inner_calls);
+                            for cr in &inner_calls {
+                                for ca in cr.args {
+                                    let mut croots = Vec::new();
+                                    collect_ref_roots(&ca.value, &mut croots);
+                                    for root in croots {
+                                        if let Some(r) =
+                                            resolve(&root, current_aliases, current_shadows)
+                                        {
+                                            out.insert(r);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let pre_aliases = current_aliases.clone();
             let pre_shadows = current_shadows.clone();
             match stmt {
                 Stmt::Local(l) => {
-                    for (name, val) in l.names.iter().zip(if l.values.len() == 1 { vec![&l.values[0]; l.names.len()] } else { l.values.iter().collect() }) {
-                        current_locals.insert(name.clone());
-                        let mut roots = Vec::new();
-                        collect_ref_roots(val, &mut roots);
-                        let resolved = roots.iter().find_map(|p| resolve(p, &pre_aliases, &pre_shadows));
-                        if let Some(r) = resolved {
-                            current_shadows.remove(name.as_str());
-                            current_aliases.insert(name.clone(), r);
-                        } else {
+                    if l.values.is_empty() {
+                        for name in &l.names {
+                            current_locals.insert(name.clone());
                             current_aliases.remove(name.as_str());
                             current_shadows.insert(name.clone());
+                        }
+                    } else {
+                        for (name, val) in l.names.iter().zip(if l.values.len() == 1 { vec![&l.values[0]; l.names.len()] } else { l.values.iter().collect() }) {
+                            current_locals.insert(name.clone());
+                            let mut roots = Vec::new();
+                            collect_ref_roots(val, &mut roots);
+                            let resolved = roots.iter().find_map(|p| resolve(p, &pre_aliases, &pre_shadows));
+                            if let Some(r) = resolved {
+                                current_shadows.remove(name.as_str());
+                                current_aliases.insert(name.clone(), r);
+                            } else {
+                                current_aliases.remove(name.as_str());
+                                current_shadows.insert(name.clone());
+                            }
                         }
                     }
                 }
@@ -1512,6 +1586,18 @@ impl<'a> Checker<'a> {
                                 .entry(bname.clone())
                                 .or_default()
                                 .extend(sroots.iter().cloned());
+                        }
+                    }
+                }
+                Stmt::Return { .. } => {
+                    for &(fp, fr, fb) in deferred_fnlits.iter().rev() {
+                        let mut inner_bound: HashSet<String> =
+                            fp.iter().map(|p| p.name.clone()).collect();
+                        inner_bound.extend(fr.iter().filter_map(|r| r.name.clone()));
+                        for ir in self.collect_mutation_roots(st, fb, &inner_bound) {
+                            if let Some(r) = resolve(&ir, current_aliases, current_shadows) {
+                                out.insert(r);
+                            }
                         }
                     }
                 }
@@ -1646,6 +1732,17 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                }
+            }
+        }
+        let exit_aliases = alias_stack.last().unwrap();
+        let exit_shadows = shadow_stack.last().unwrap();
+        for &(fp, fr, fb) in deferred_fnlits.iter().rev() {
+            let mut inner_bound: HashSet<String> = fp.iter().map(|p| p.name.clone()).collect();
+            inner_bound.extend(fr.iter().filter_map(|r| r.name.clone()));
+            for ir in self.collect_mutation_roots(st, fb, &inner_bound) {
+                if let Some(r) = resolve(&ir, exit_aliases, exit_shadows) {
+                    out.insert(r);
                 }
             }
         }
@@ -10131,8 +10228,72 @@ impl<'a> Checker<'a> {
         aliases: &mut HashSet<String>,
         depth: usize,
     ) -> bool {
+        let mut defers: Vec<(&Expr, usize)> = Vec::new();
+        if self.block_mutates_const_param_inner(block, aliases, &mut defers, depth) {
+            return true;
+        }
+        self.replay_const_param_defers(&defers, aliases, depth)
+    }
+
+    fn merge_const_param_defer<'ast>(
+        defers: &mut Vec<(&'ast Expr, usize)>,
+        call: &'ast Expr,
+        tag: usize,
+    ) -> bool {
+        if defers.iter().any(|(_, t)| *t == tag) {
+            return false;
+        }
+        defers.push((call, tag));
+        true
+    }
+
+    fn merge_const_param_defers<'ast>(
+        into: &mut Vec<(&'ast Expr, usize)>,
+        from: Vec<(&'ast Expr, usize)>,
+    ) -> bool {
+        let mut grew = false;
+        for (call, tag) in from {
+            grew |= Self::merge_const_param_defer(into, call, tag);
+        }
+        grew
+    }
+
+    fn replay_const_param_defers(
+        &self,
+        defers: &[(&Expr, usize)],
+        aliases: &HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        let mut replay_aliases = aliases.clone();
+        for &(dcall, _) in defers.iter().rev() {
+            if let Expr::Call { callee, args, .. } = crate::model::unwrap_parens(dcall) {
+                let inner_callee = crate::model::unwrap_parens(callee);
+                if self.expr_fnlit_mutates_const_param(inner_callee, &replay_aliases, depth) {
+                    return true;
+                }
+                let cr = CallRef {
+                    callee,
+                    args,
+                    span: dcall.span(),
+                };
+                if self.call_mutates_const_param(&cr, &replay_aliases, depth) {
+                    return true;
+                }
+                self.record_call_const_alias_stores(&cr, &mut replay_aliases);
+            }
+        }
+        false
+    }
+
+    fn block_mutates_const_param_inner<'ast>(
+        &self,
+        block: &'ast Block,
+        aliases: &mut HashSet<String>,
+        defers: &mut Vec<(&'ast Expr, usize)>,
+        depth: usize,
+    ) -> bool {
         for s in &block.stmts {
-            if self.stmt_mutates_const_param(s, aliases, depth) {
+            if self.stmt_mutates_const_param(s, aliases, defers, depth) {
                 return true;
             }
         }
@@ -10159,12 +10320,35 @@ impl<'a> Checker<'a> {
         roots.iter().any(|r| aliases.contains(r))
     }
 
-    fn stmt_mutates_const_param(
+    fn stmt_mutates_const_param<'ast>(
         &self,
-        stmt: &Stmt,
+        stmt: &'ast Stmt,
         aliases: &mut HashSet<String>,
+        defers: &mut Vec<(&'ast Expr, usize)>,
         depth: usize,
     ) -> bool {
+        if let Stmt::Defer { call, .. } = stmt {
+            if let Expr::Call { callee, args, .. } = crate::model::unwrap_parens(call) {
+                if matches!(crate::model::unwrap_parens(callee), Expr::FnLit { .. }) {
+                    let mut arg_calls = Vec::new();
+                    for a in args {
+                        if self.expr_fnlit_mutates_const_param(&a.value, aliases, depth) {
+                            return true;
+                        }
+                        walk::expr_calls(&a.value, &mut arg_calls);
+                    }
+                    for cr in &arg_calls {
+                        if self.call_mutates_const_param(cr, aliases, depth) {
+                            return true;
+                        }
+                        self.record_call_const_alias_stores(cr, aliases);
+                    }
+                    Self::merge_const_param_defer(defers, call, ast_stmt_tag(stmt));
+                    return false;
+                }
+            }
+        }
+
         match stmt {
             Stmt::Assign {
                 targets, values, ..
@@ -10270,6 +10454,9 @@ impl<'a> Checker<'a> {
                         return true;
                     }
                 }
+                if self.replay_const_param_defers(defers, aliases, depth) {
+                    return true;
+                }
             }
             Stmt::Expr { expr, .. } | Stmt::Defer { call: expr, .. } => {
                 if self.expr_fnlit_mutates_const_param(expr, aliases, depth) {
@@ -10294,22 +10481,44 @@ impl<'a> Checker<'a> {
                 ..
             } => {
                 let mut branch_aliases = aliases.clone();
+                let mut branch_defers = defers.clone();
                 if let Some(i) = init {
-                    if self.stmt_mutates_const_param(i, &mut branch_aliases, depth) {
+                    if self.stmt_mutates_const_param(
+                        i,
+                        &mut branch_aliases,
+                        &mut branch_defers,
+                        depth,
+                    ) {
                         return true;
                     }
                 }
                 let mut then_aliases = branch_aliases.clone();
-                if self.block_mutates_const_param(then, &mut then_aliases, depth) {
+                let mut then_defers = branch_defers.clone();
+                if self.block_mutates_const_param_inner(
+                    then,
+                    &mut then_aliases,
+                    &mut then_defers,
+                    depth,
+                ) {
                     return true;
                 }
                 aliases.extend(then_aliases);
+                Self::merge_const_param_defers(defers, then_defers);
                 if let Some(o) = otherwise {
                     let mut else_aliases = branch_aliases;
-                    if self.stmt_mutates_const_param(o, &mut else_aliases, depth) {
+                    let mut else_defers = branch_defers;
+                    if self.stmt_mutates_const_param(
+                        o,
+                        &mut else_aliases,
+                        &mut else_defers,
+                        depth,
+                    ) {
                         return true;
                     }
                     aliases.extend(else_aliases);
+                    Self::merge_const_param_defers(defers, else_defers);
+                } else {
+                    Self::merge_const_param_defers(defers, branch_defers);
                 }
             }
             Stmt::For { kind, body, .. } => {
@@ -10318,8 +10527,10 @@ impl<'a> Checker<'a> {
                 // entry and end-of-body alias sets until it stops growing
                 // (the set only grows and is bounded by the body's names).
                 let mut entry = aliases.clone();
+                let mut entry_defers = defers.clone();
                 loop {
                     let mut body_aliases = entry.clone();
+                    let mut body_defers = entry_defers.clone();
                     match kind {
                         hy_syntax::ForKind::Iterate { vars, expr } => {
                             let reaches = Self::expr_reaches_const_aliases(expr, &body_aliases);
@@ -10336,27 +10547,36 @@ impl<'a> Checker<'a> {
                         }
                         _ => {}
                     }
-                    if self.block_mutates_const_param(body, &mut body_aliases, depth) {
+                    if self.block_mutates_const_param_inner(
+                        body,
+                        &mut body_aliases,
+                        &mut body_defers,
+                        depth,
+                    ) {
                         return true;
                     }
-                    if body_aliases.is_subset(&entry) {
+                    let defers_grew = Self::merge_const_param_defers(&mut entry_defers, body_defers);
+                    if body_aliases.is_subset(&entry) && !defers_grew {
                         break;
                     }
                     entry.extend(body_aliases);
                 }
                 aliases.extend(entry);
+                Self::merge_const_param_defers(defers, entry_defers);
             }
             Stmt::Managed { body, .. } | Stmt::Block { block: body, .. } => {
                 let mut body_aliases = aliases.clone();
-                if self.block_mutates_const_param(body, &mut body_aliases, depth) {
+                if self.block_mutates_const_param_inner(body, &mut body_aliases, defers, depth) {
                     return true;
                 }
                 aliases.extend(body_aliases);
             }
             Stmt::Match { subject, arms, .. } => {
                 let subject_reaches = Self::expr_reaches_const_aliases(subject, aliases);
+                let base_defers = defers.clone();
                 for arm in arms {
                     let mut arm_aliases = aliases.clone();
+                    let mut arm_defers = base_defers.clone();
                     if let hy_syntax::MatchPattern::Path {
                         binding: Some(bname),
                         ..
@@ -10368,15 +10588,23 @@ impl<'a> Checker<'a> {
                             arm_aliases.remove(bname);
                         }
                     }
-                    if self.block_mutates_const_param(&arm.body, &mut arm_aliases, depth) {
+                    if self.block_mutates_const_param_inner(
+                        &arm.body,
+                        &mut arm_aliases,
+                        &mut arm_defers,
+                        depth,
+                    ) {
                         return true;
                     }
                     aliases.extend(arm_aliases);
+                    Self::merge_const_param_defers(defers, arm_defers);
                 }
             }
             Stmt::Select { arms, .. } => {
+                let base_defers = defers.clone();
                 for arm in arms {
                     let mut arm_aliases = aliases.clone();
+                    let mut arm_defers = base_defers.clone();
                     match &arm.kind {
                         hy_syntax::SelectArmKind::Send { value, .. } => {
                             if Self::expr_reaches_const_aliases(value, aliases) {
@@ -10390,10 +10618,16 @@ impl<'a> Checker<'a> {
                         }
                         _ => {}
                     }
-                    if self.block_mutates_const_param(&arm.body, &mut arm_aliases, depth) {
+                    if self.block_mutates_const_param_inner(
+                        &arm.body,
+                        &mut arm_aliases,
+                        &mut arm_defers,
+                        depth,
+                    ) {
                         return true;
                     }
                     aliases.extend(arm_aliases);
+                    Self::merge_const_param_defers(defers, arm_defers);
                 }
             }
             _ => {}
